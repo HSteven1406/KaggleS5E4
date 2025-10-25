@@ -1,0 +1,240 @@
+---
+title: "PodcastListeningTimeV2.0"
+author: "Steven Hanssens"
+date: "2025-04-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(forcats) # Nécessaire pour fct_reorder()
+library(tidyr)
+library(corrplot)
+library(tidyverse)
+library(randomForest)
+library(mice)
+library(xgboost)
+library(caret)
+library(iml)
+library(Metrics)
+library(fastDummies)
+library(h2o)
+```
+
+## Loading Data
+
+First, we load the data, take out the id column (irrelevant for any analysis) and have a first look at our data.
+
+```{r}
+train <- read.csv('./data/train.csv')
+test <- read.csv('./data/test.csv')
+
+testID <- test$id
+
+train <- subset(train, select=-id)
+test <- subset(test, select=-id)
+```
+
+```{r}
+head(train)
+summary(train)
+```
+
+## Preprocessing
+### Dealing with strange value and NA's
+
+As we can see, we have many NA's and some strange value in Number_of_Ads variable. Having 103.910 ads seems pretty strange. We search what are the values of this variable.
+
+```{r}
+Number_of_Ads_Values <- unique(train$Number_of_Ads)
+Number_of_Ads_Values
+```
+
+Values go from 0 to 3 (seems good) but, apart from that, go from 12 to 103.88 (impossible). We change these values to the median (calculated with values lower than 12).
+
+```{r}
+#highNoA <- train[train$Number_of_Ads  > 3 & !is.na(train$Number_of_Ads),]
+#highNoA
+train[train$Number_of_Ads >=12 & !is.na(train$Number_of_Ads), "Number_of_Ads"] <- median(train[train$Number_of_Ads<12 & !is.na(train$Number_of_Ads),"Number_of_Ads"])
+train[is.na(train$Number_of_Ads),"Number_of_Ads"] <- median(train$Number_of_Ads, na.rm=T)
+```
+
+For the other columns with NA's, we replace it by the median.
+
+```{r}
+train[is.na(train$Episode_Length_minutes),"Episode_Length_minutes"] <- median(train$Episode_Length_minutes,na.rm=TRUE)
+train[is.na(train$Guest_Popularity_percentage),"Guest_Popularity_percentage"] <- median(train$Guest_Popularity_percentage, na.rm=TRUE)
+```
+
+### Encoding Character Variables
+
+We have many character variables. We will encode it in numeric type. This will ease the work later when preparing our model.
+
+Regarding Podcast_Name, Genre, Publication_Time and Episode_Sentiment, we do a One-Hot Encoding.
+
+```{r}
+train <- dummy_cols(train, select_columns = "Podcast_Name", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+train <- dummy_cols(train, select_columns = "Genre", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+train <- dummy_cols(train, select_columns = "Publication_Time", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+train <- dummy_cols(train, select_columns = "Episode_Sentiment", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+```
+
+For Publication_Day, we make a Label Encoding.
+
+```{r}
+train$Publication_Day<-
+    as.integer(factor(train$Publication_Day,levels=c("Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"),ordered=TRUE))
+```
+
+Finally, for Episode_Title, we extract the number of the episode to have a numerical variable. 
+
+```{r}
+train$EpisodeNumber <- as.numeric(unlist(regmatches(train$Episode_Title, gregexpr("[0-9]+", train$Episode_Title))))
+train <- subset(train, select=-Episode_Title)
+```
+
+## Model Building
+We make a partition of our train datas to have a validation set.
+
+```{r}
+set.seed(123)
+trainIndex <- createDataPartition(train$Listening_Time_minutes, p = 0.8, list = FALSE)
+trainData <- train[trainIndex, ]
+valData <- train[-trainIndex, ]
+```
+
+### XGBoost
+
+We build dMatrix to be able to use an xgboost model.
+
+```{r}
+trainDataMatrix <- xgb.DMatrix(data= as.matrix(subset(trainData, select=-Listening_Time_minutes)),
+                           label = trainData$Listening_Time_minutes)
+valMatrix <- xgb.DMatrix(data = as.matrix(subset(valData, select=-Listening_Time_minutes)), 
+                         label = valData$Listening_Time_minutes)
+```
+
+#### Searching the best parameters
+Let's try some combinations of parameters.
+
+This will be our possible combinations.
+```{r}
+grid <- expand.grid(   
+  eta = c(0.01, 0.1, 0.3),
+  max_depth = c(4, 6, 8),
+  subsample = c(0.7, 0.8, 0.9),
+  colsample_bytree = c(0.7, 0.8, 0.9)
+)
+
+```
+
+We build each models and search for the best combination of parameters.
+
+```{r}
+results <- apply(grid, 1, function(params) {
+  xgb.train(
+    params = as.list(params),
+    data = trainDataMatrix,
+    nrounds = 100,
+    nthread = 6
+  )
+})
+
+predGrid <- apply(as.array(results),1, function(model) {
+  predict(model, valMatrix)[[1]]
+})
+
+rmseGrid <- apply(predGrid,2, function(prediction) {
+  dataGrid <- data.frame(actual=valData$Listening_Time_minutes, predicted = prediction)
+  rmse(dataGrid$actual, dataGrid$predicted)
+})
+
+MinIndex <- which.min(rmseGrid)
+bestparams <- grid[MinIndex,]
+bestparams     
+```
+
+#### Building
+Finally, we can build our model using the best combination of parameters.
+
+```{r}
+params <- list(
+  booster = "gbtree",
+  objective = "reg:squarederror",
+  eta = 0.1,
+  max_depth = 6,
+  colsample_bytree = 0.9,
+  subsample = 0.8
+#  lambda = 1,
+#  alpha = 0.5
+)
+
+trainMatrix <- xgb.DMatrix(data= as.matrix(subset(train, select=-Listening_Time_minutes)),
+                           label = train$Listening_Time_minutes)
+
+bst <- xgb.train(
+  params = params,
+  data = trainMatrix,
+  nrounds = 100,
+  nthread = 4  # Adjust the number of threads
+)
+
+        nfolds = 5,
+        learn_rate = .1,
+        ntrees = 220,
+       
+```
+
+Now, let's see how each column participate in the value of the Price column.
+
+```{r}
+importance <- xgb.importance(feature_names = colnames(trainMatrix), model = bst)
+
+xgb.plot.importance(importance_matrix = importance)
+```
+
+## Prediction
+Now, we apply the same preprocessing used on the training data for the testing data.
+
+```{r}
+test[test$Number_of_Ads >=12 & !is.na(test$Number_of_Ads), "Number_of_Ads"] <- median(test[test$Number_of_Ads<12 & !is.na(test$Number_of_Ads),"Number_of_Ads"])
+test[is.na(test$Number_of_Ads),"Number_of_Ads"] <- median(test$Number_of_Ads, na.rm=T)
+
+test[is.na(test$Episode_Length_minutes),"Episode_Length_minutes"] <- median(test$Episode_Length_minutes,na.rm=TRUE)
+test[is.na(test$Guest_Popularity_percentage),"Guest_Popularity_percentage"] <- median(test$Guest_Popularity_percentage, na.rm=TRUE)
+
+test <- dummy_cols(test, select_columns = "Podcast_Name", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+test <- dummy_cols(test, select_columns = "Genre", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+test <- dummy_cols(test, select_columns = "Publication_Time", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+
+test <- dummy_cols(test, select_columns = "Episode_Sentiment", remove_first_dummy = FALSE, remove_selected_columns = TRUE)
+test$Publication_Day<-
+    as.integer(factor(test$Publication_Day,levels=c("Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"),ordered=TRUE))
+
+test$EpisodeNumber <- as.numeric(unlist(regmatches(test$Episode_Title, gregexpr("[0-9]+", test$Episode_Title))))
+test <- subset(test, select=-Episode_Title)
+
+
+test$Listening_Time_minutes <- 0
+testMatrix <- xgb.DMatrix(data = as.matrix(subset(test, select=-Listening_Time_minutes)), 
+                          label = test$Listening_Time_minutes)
+
+pred <- predict(bst,testMatrix)
+```
+
+Now, we write our .csv file to do the submission.
+
+```{r}
+data <- data.frame(id = testID, Listening_Time_minutes = pred)
+
+write.csv(data, file = "h20v1.0.csv", row.names = F)
+
+```
